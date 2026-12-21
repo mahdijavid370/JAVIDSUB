@@ -2,13 +2,10 @@ import os
 import json
 import base64
 import hashlib
-import asyncio
 import requests
 from urllib.parse import urlparse
 
 # ---------- تنظیمات ----------
-TCP_TIMEOUT = float(os.getenv("TCP_TIMEOUT", "5.0"))
-TCP_CONCURRENCY = int(os.getenv("TCP_CONCURRENCY", "300"))
 VALID_PROTOCOLS = (
     "vless://", "vmess://", "trojan://", "ss://",
     "shadowsocks://", "tuic://", "hy2://",
@@ -85,6 +82,7 @@ def is_valid_config(line: str) -> bool:
     )
 
 def extract_fingerprint(config: str) -> str:
+    """فینگرپرینت برای حذف کانفیگ‌های تکراری"""
     hp = extract_host_port(config)
     if not hp:
         return hashlib.md5(config.encode()).hexdigest()
@@ -106,58 +104,6 @@ def extract_fingerprint(config: str) -> str:
     except Exception:
         key = config
     return hashlib.md5(key.encode()).hexdigest()
-
-# ---------- تست TCP ----------
-async def tcp_check(host: str, port: int, sem: asyncio.Semaphore):
-    async with sem:
-        loop = asyncio.get_event_loop()
-        start = loop.time()
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port),
-                timeout=TCP_TIMEOUT,
-            )
-            elapsed = (loop.time() - start) * 1000.0
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-            return True, elapsed
-        except Exception:
-            return False, 99999.0
-
-def tcp_filter(configs: list[str]) -> list[str]:
-    if not configs:
-        return []
-
-    print(f"🔌 شروع تست TCP برای {len(configs)} کانفیگ (timeout={TCP_TIMEOUT}s, concurrency={TCP_CONCURRENCY})...")
-
-    async def check_all():
-        sem = asyncio.Semaphore(TCP_CONCURRENCY)
-
-        async def check_one(cfg):
-            hp = extract_host_port(cfg)
-            if not hp:
-                return cfg, False, 99999.0
-            ok, ping = await tcp_check(hp[0], hp[1], sem)
-            return cfg, ok, ping
-
-        tasks = [check_one(c) for c in configs]
-        results = await asyncio.gather(*tasks)
-
-        working = [(cfg, ping) for cfg, ok, ping in results if ok]
-        working.sort(key=lambda x: x[1])
-        return working
-
-    working = asyncio.run(check_all())
-
-    print(f"✅ کانفیگ‌های با پورت باز TCP: {len(working)} از {len(configs)}")
-    if working:
-        print(f"   ⚡ سریع‌ترین تأخیر: {working[0][1]:.0f} ms")
-        print(f"   🐢 کندترین تأخیر:  {working[-1][1]:.0f} ms")
-
-    return [cfg for cfg, _ in working]
 
 # ---------- منطق اصلی ----------
 def fetch_and_process_subs():
@@ -204,15 +150,7 @@ def fetch_and_process_subs():
         print("⚠️ هیچ کانفیگ معتبری پیدا نشد. فایلی ساخته نمی‌شود.")
         return
 
-    # 🔌 تست TCP
-    tcp_alive = tcp_filter(final_list)
-
-    if tcp_alive:
-        final_list = tcp_alive
-    else:
-        print("⚠️ هیچ کانفیگی تست TCP رو پاس نکرد! خروجی خالی خواهد بود.")
-
-    # فیلتر نهایی
+    # فیلتر نهایی برای اطمینان
     final_list = [c for c in final_list if isinstance(c, str) and c.strip()]
 
     # پاک‌سازی فایل‌های قدیمی JAVIDSUB
@@ -223,7 +161,7 @@ def fetch_and_process_subs():
             except Exception:
                 pass
 
-    # ذخیره خروجی (بدون هیچ محدودیتی)
+    # ذخیره خروجی
     with open("JAVIDSUB.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(final_list))
 
