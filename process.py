@@ -285,8 +285,7 @@ def fetch_and_process_subs():
 
     print(f"تعداد منابع ورودی: {len(urls)}")
     session = requests.Session()
-    all_configs = []
-    seen_fingerprints = set()
+    unique_configs = OrderedDict()
     totals = {
         "downloaded_lines": 0,
         "valid": 0,
@@ -315,15 +314,13 @@ def fetch_and_process_subs():
                     continue
 
                 stats["valid"] += 1
-                # Keep every valid config, including exact and semantic duplicates.
-                # Fingerprints are used only for reporting; never for filtering.
+                # Remove duplicate configs using their semantic fingerprint.
                 key = fingerprint(line)
-                if key in seen_fingerprints:
+                if key in unique_configs:
                     stats["duplicates"] += 1
                 else:
-                    seen_fingerprints.add(key)
-                all_configs.append(line)
-                stats["added"] += 1
+                    unique_configs[key] = line
+                    stats["added"] += 1
 
             print(
                 f"[{index}/{len(urls)}] OK | "
@@ -343,15 +340,15 @@ def fetch_and_process_subs():
         totals["duplicates"] += stats["duplicates"]
         totals["invalid"] += stats["invalid"]
 
-    final_configs = all_configs
+    final_configs = list(unique_configs.values())
     print("\n========== گزارش نهایی JAVIDSUB ==========")
     print(f"تعداد منابع: {len(urls)}")
     print(f"مجموع خطوط غیرخالی دریافت‌شده: {totals['downloaded_lines']}")
     print(f"کانفیگ‌های معتبر (با احتساب تکراری): {totals['valid']}")
-    print(f"کانفیگ‌های تکراری شناسایی‌شده (اما حذف‌نشده): {totals['duplicates']}")
+    print(f"کانفیگ‌های تکراری حذف‌شده: {totals['duplicates']}")
     print(f"خطوط نامعتبر/غیرکانفیگ: {totals['invalid']}")
     print(f"خطاهای دریافت/پردازش منبع: {totals['errors']}")
-    print(f"کل کانفیگ‌های معتبر خروجی (با احتساب تکراری): {len(final_configs)}")
+    print(f"کانفیگ‌های یکتای خروجی: {len(final_configs)}")
     print("===========================================\n")
 
     if not final_configs:
@@ -362,7 +359,7 @@ def fetch_and_process_subs():
     with open(output_path, "w", encoding="utf-8", newline="\n") as output:
         output.write("\n".join(final_configs) + "\n")
 
-    print(f"فایل {output_path} با {len(final_configs)} کانفیگ معتبر ذخیره شد؛ هیچ مورد تکراری حذف نشده است.")
+    print(f"فایل {output_path} با {len(final_configs)} کانفیگ یکتا ذخیره شد.")
 
 
 if __name__ == "__main__":
