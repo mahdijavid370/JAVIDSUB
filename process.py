@@ -7,9 +7,8 @@ import requests
 from urllib.parse import urlparse
 
 # ---------- تنظیمات ----------
-MAX_OUTPUT = int(os.getenv("MAX_OUTPUT", "2000"))
 TCP_TIMEOUT = float(os.getenv("TCP_TIMEOUT", "5.0"))
-TCP_CONCURRENCY = int(os.getenv("TCP_CONCURRENCY", "200"))
+TCP_CONCURRENCY = int(os.getenv("TCP_CONCURRENCY", "300"))
 VALID_PROTOCOLS = (
     "vless://", "vmess://", "trojan://", "ss://",
     "shadowsocks://", "tuic://", "hy2://",
@@ -109,8 +108,7 @@ def extract_fingerprint(config: str) -> str:
     return hashlib.md5(key.encode()).hexdigest()
 
 # ---------- تست TCP ----------
-async def tcp_check(host: str, port: int, sem: asyncio.Semaphore) -> tuple[bool, float]:
-    """برقراری اتصال TCP و برگرداندن (موفق؟, تأخیر به میلی‌ثانیه)"""
+async def tcp_check(host: str, port: int, sem: asyncio.Semaphore):
     async with sem:
         loop = asyncio.get_event_loop()
         start = loop.time()
@@ -130,11 +128,10 @@ async def tcp_check(host: str, port: int, sem: asyncio.Semaphore) -> tuple[bool,
             return False, 99999.0
 
 def tcp_filter(configs: list[str]) -> list[str]:
-    """فیلتر کردن کانفیگ‌ها بر اساس باز بودن پورت TCP، مرتب‌شده بر اساس تأخیر"""
     if not configs:
         return []
 
-    print(f"🔌 شروع تست TCP برای {len(configs)} کانفیگ (timeout={TCP_TIMEOUT}s)...")
+    print(f"🔌 شروع تست TCP برای {len(configs)} کانفیگ (timeout={TCP_TIMEOUT}s, concurrency={TCP_CONCURRENCY})...")
 
     async def check_all():
         sem = asyncio.Semaphore(TCP_CONCURRENCY)
@@ -207,17 +204,13 @@ def fetch_and_process_subs():
         print("⚠️ هیچ کانفیگ معتبری پیدا نشد. فایلی ساخته نمی‌شود.")
         return
 
-    # 🔌 تست TCP: فقط کانفیگ‌هایی که پورت‌شون بازه نگه داشته می‌شن
+    # 🔌 تست TCP
     tcp_alive = tcp_filter(final_list)
 
     if tcp_alive:
         final_list = tcp_alive
     else:
         print("⚠️ هیچ کانفیگی تست TCP رو پاس نکرد! خروجی خالی خواهد بود.")
-
-    # محدود کردن به MAX_OUTPUT
-    if len(final_list) > MAX_OUTPUT:
-        final_list = final_list[:MAX_OUTPUT]
 
     # فیلتر نهایی
     final_list = [c for c in final_list if isinstance(c, str) and c.strip()]
@@ -230,7 +223,7 @@ def fetch_and_process_subs():
             except Exception:
                 pass
 
-    # ذخیره خروجی
+    # ذخیره خروجی (بدون هیچ محدودیتی)
     with open("JAVIDSUB.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(final_list))
 
