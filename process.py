@@ -149,11 +149,32 @@ def is_valid_config(line: str) -> bool:
     return scheme in VALID_SCHEMES and extract_host_port(line) is not None
 
 
+def decode_ss_credentials(userinfo: str) -> str:
+    """
+    Decode SIP002 Shadowsocks user-info independently of subscription decoding.
+    SS credentials commonly decode to plain 'method:password', not a URI/JSON.
+    """
+    value = userinfo.strip()
+    if not value:
+        return ""
+    padded = value + "=" * (-len(value) % 4)
+    try:
+        raw = base64.b64decode(
+            padded.encode("ascii"), altchars=b"-_", validate=True
+        )
+        decoded = raw.decode("utf-8").strip()
+        if ":" in decoded:
+            return decoded
+    except (ValueError, UnicodeError):
+        pass
+    return value
+
+
 def fingerprint(config: str) -> str:
     """
-    Remove only presentation differences (fragment, host case, query ordering).
-    Keep credentials and transport/security parameters so distinct endpoints
-    are not accidentally collapsed into one entry.
+    Build a semantic fingerprint from connection settings, not the display name.
+    Fragments and known remark fields are ignored. Authentication, endpoint,
+    transport, TLS and plugin parameters remain part of the identity.
     """
     config = config.strip()
     scheme = config.split("://", 1)[0].lower()
@@ -161,30 +182,51 @@ def fingerprint(config: str) -> str:
     if scheme == "vmess":
         data = parse_vmess(config)
         if data is not None:
-            data = dict(data)
-            data.pop("ps", None)  # display name only
-            data["add"] = clean_host(str(data.get("add", "")))
-            data["port"] = str(data.get("port", ""))
-            canonical = "vmess://" + json.dumps(
-                data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            normalized = {}
+            for key, value in data.items():
+                if str(key).lower() in {"ps", "remark", "remarks", "name"}:
+                    continue
+                normalized[str(key).lower()] = value
+            normalized["add"] = clean_host(str(data.get("add", "")))
+            normalized["port"] = parse_port(data.get("port"))
+            if "id" in normalized:
+                normalized["id"] = str(normalized["id"]).lower()
+            canonical = "vmess|" + json.dumps(
+                normalized, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False
             )
             return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     if scheme in {"ss", "shadowsocks"}:
-        # Decode legacy links when possible; otherwise normalize the URI below.
-        hp = parse_ss_host_port(config)
-        if hp:
-            body = config.split("://", 1)[1].split("#", 1)[0]
-            method_password = ""
-            if "@" in body:
-                userinfo = body.rsplit("@", 1)[0]
-                method_password = decode_base64_text(userinfo) or userinfo
-            else:
-                decoded = decode_base64_text(body)
-                if decoded and "@" in decoded:
-                    method_password = decoded.rsplit("@", 1)[0]
-            canonical = f"ss|{hp[0]}|{hp[1]}|{method_password}"
-            return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        try:
+            parsed = urlsplit(config)
+            host = clean_host(parsed.hostname or "")
+            port = parse_port(parsed.port)
+            if host and port:
+                credentials = decode_ss_credentials(parsed.username or "")
+                if not credentials and parsed.password:
+                    credentials = decode_ss_credentials(parsed.password)
+                # Legacy SS links may encode the complete method:password@host:port.
+                if not credentials:
+                    body = config.split("://", 1)[1].split("#", 1)[0]
+                    body = body.split("?", 1)[0]
+                    decoded = decode_ss_credentials(body)
+                    if "@" in decoded:
+                        credentials = decoded.rsplit("@", 1)[0]
+                # Plugin/transport settings can change how the proxy connects.
+                query_items = [
+                    (k.lower(), v) for k, v in parse_qsl(
+                        parsed.query, keep_blank_values=True
+                    )
+                    if k.lower() not in {"remarks", "remark", "name", "ps"}
+                ]
+                canonical = "|".join([
+                    "ss", host, str(port), credentials,
+                    urlencode(sorted(query_items))
+                ])
+                return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        except ValueError:
+            pass
 
     try:
         parsed = urlsplit(config)
@@ -192,14 +234,23 @@ def fingerprint(config: str) -> str:
         port = parsed.port or ""
         username = parsed.username or ""
         password = parsed.password or ""
-        query = urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
+        # Normalize UUID-like identities without changing passwords.
+        if scheme == "vless":
+            username = username.lower()
+        query_items = [
+            (k.lower(), v) for k, v in parse_qsl(
+                parsed.query, keep_blank_values=True
+            )
+            if k.lower() not in {"remarks", "remark", "name", "ps", "emoji", "flag"}
+        ]
+        query = urlencode(sorted(query_items))
         canonical = urlunsplit((
             scheme,
             f"{username}:{password}@{host}:{port}" if username or password
             else f"{host}:{port}",
             parsed.path,
             query,
-            "",  # fragment is a display label, not connection data
+            "",  # fragment is always a display label
         ))
     except ValueError:
         canonical = config.strip()
