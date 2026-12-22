@@ -288,9 +288,6 @@ def fetch_and_process_subs():
     all_configs = []
     totals = {
         "downloaded_lines": 0,
-        "valid": 0,
-        "duplicates": 0,
-        "invalid": 0,
         "errors": 0,
     }
 
@@ -308,21 +305,14 @@ def fetch_and_process_subs():
             stats["lines"] = len(lines)
 
             for line in lines:
-                # Ignore common comment/header lines, but count them as invalid.
-                if not is_valid_config(line):
-                    stats["invalid"] += 1
-                    continue
-
-                stats["valid"] += 1
-                # Keep every valid config, including exact and semantic duplicates.
+                # Preserve every non-empty line without validating or deduplicating.
                 all_configs.append(line)
                 stats["added"] += 1
 
             print(
                 f"[{index}/{len(urls)}] OK | "
-                f"خطوط: {stats['lines']} | معتبر: {stats['valid']} | "
-                f"جدید: {stats['added']} | تکراری: {stats['duplicates']} | "
-                f"نامعتبر/غیرکانفیگ: {stats['invalid']} | منبع: {url[:75]}"
+                f"خطوط دریافت‌شده: {stats['lines']} | "
+                f"خطوط نگه‌داشته‌شده: {stats['added']} | منبع: {url[:75]}"
             )
         except requests.RequestException as exc:
             totals["errors"] += 1
@@ -332,30 +322,26 @@ def fetch_and_process_subs():
             print(f"[{index}/{len(urls)}] ERROR | پردازش منبع ناموفق: {url[:75]} | {exc}")
 
         totals["downloaded_lines"] += stats["lines"]
-        totals["valid"] += stats["valid"]
-        totals["duplicates"] += stats["duplicates"]
-        totals["invalid"] += stats["invalid"]
 
     final_configs = all_configs
     print("\n========== گزارش نهایی JAVIDSUB ==========")
     print(f"تعداد منابع: {len(urls)}")
     print(f"مجموع خطوط غیرخالی دریافت‌شده: {totals['downloaded_lines']}")
-    print(f"کانفیگ‌های معتبر (با احتساب تکراری): {totals['valid']}")
+    print("اعتبارسنجی کانفیگ‌ها: غیرفعال")
     print("حذف موارد تکراری: غیرفعال")
-    print(f"خطوط نامعتبر/غیرکانفیگ: {totals['invalid']}")
     print(f"خطاهای دریافت/پردازش منبع: {totals['errors']}")
-    print(f"تعداد کانفیگ‌های خروجی (با احتساب تکراری‌ها): {len(final_configs)}")
+    print(f"تعداد خطوط خروجی (با احتساب همه خطوط ورودی): {len(final_configs)}")
     print("===========================================\n")
 
     if not final_configs:
-        print("ERROR: هیچ کانفیگ معتبری استخراج نشد؛ خروجی قبلی حفظ می‌شود.")
+        print("ERROR: هیچ خط غیرخالی‌ای دریافت نشد؛ خروجی قبلی حفظ می‌شود.")
         raise SystemExit(1)
 
     output_path = "JAVIDSUB.txt"
     with open(output_path, "w", encoding="utf-8", newline="\n") as output:
         output.write("\n".join(final_configs) + "\n")
 
-    print(f"فایل {output_path} با {len(final_configs)} کانفیگ ذخیره شد؛ موارد تکراری حفظ شدند.")
+    print(f"فایل {output_path} با {len(final_configs)} خط ذخیره شد؛ اعتبارسنجی و حذف تکراری‌ها انجام نشد.")
 
 
 if __name__ == "__main__":
