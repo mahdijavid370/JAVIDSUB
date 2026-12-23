@@ -7,7 +7,6 @@ from collections import OrderedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
-import time
 
 
 # Supported Xray / sing-box subscription URI schemes.
@@ -268,42 +267,14 @@ def get_subscription_urls():
     ]
 
 
-def measure_subscription_fetch(session: requests.Session, url: str):
-    """
-    Fetch and decode a subscription while measuring actual elapsed wall time.
-
-    response.elapsed is Requests' time-to-response-headers (TTFB-like).
-    request_ms includes downloading the response body; decode_ms measures
-    local subscription decoding separately. perf_counter_ns is monotonic.
-    """
-    request_started = time.perf_counter_ns()
+def fetch_subscription(session: requests.Session, url: str):
     response = session.get(
         url,
         timeout=REQUEST_TIMEOUT,
         headers={"User-Agent": USER_AGENT},
     )
     response.raise_for_status()
-    body = response.text
-    request_finished = time.perf_counter_ns()
-
-    decode_started = time.perf_counter_ns()
-    content = decode_subscription(body)
-    decode_finished = time.perf_counter_ns()
-
-    return content, {
-        "status_code": response.status_code,
-        "bytes": len(response.content),
-        "ttfb_ms": response.elapsed.total_seconds() * 1000,
-        "request_ms": (request_finished - request_started) / 1_000_000,
-        "decode_ms": (decode_finished - decode_started) / 1_000_000,
-        "total_ms": (decode_finished - request_started) / 1_000_000,
-    }
-
-
-def fetch_subscription(session: requests.Session, url: str):
-    """Backward-compatible fetch helper; return decoded content only."""
-    content, _ = measure_subscription_fetch(session, url)
-    return content
+    return decode_subscription(response.text)
 
 
 def fetch_and_process_subs():
@@ -329,7 +300,7 @@ def fetch_and_process_subs():
             "invalid": 0,
         }
         try:
-            content, latency = measure_subscription_fetch(session, url)
+            content = fetch_subscription(session, url)
             lines = [line.strip() for line in content.splitlines() if line.strip()]
             stats["lines"] = len(lines)
 
@@ -341,12 +312,7 @@ def fetch_and_process_subs():
             print(
                 f"[{index}/{len(urls)}] OK | "
                 f"خطوط دریافت‌شده: {stats['lines']} | "
-                f"خطوط نگه‌داشته‌شده: {stats['added']} | "
-                f"تاخیر واقعی کل: {latency['total_ms']:.1f} ms | "
-                f"TTFB: {latency['ttfb_ms']:.1f} ms | "
-                f"دریافت: {latency['request_ms']:.1f} ms | "
-                f"رمزگشایی: {latency['decode_ms']:.1f} ms | "
-                f"حجم: {latency['bytes']} bytes | منبع: {url[:75]}"
+                f"خطوط نگه‌داشته‌شده: {stats['added']} | منبع: {url[:75]}"
             )
         except requests.RequestException as exc:
             totals["errors"] += 1
