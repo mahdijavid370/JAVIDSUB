@@ -3,6 +3,13 @@ import hashlib
 import json
 import os
 import re
+import socket
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from urllib.parse import quote
 from collections import OrderedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -12,7 +19,7 @@ import requests
 # Supported Xray / sing-box subscription URI schemes.
 VALID_SCHEMES = {
     "vless", "vmess", "trojan", "ss", "shadowsocks",
-    "tuic", "hy2", "hysteria2", "hysteria",
+    "tuic", "hy2", "hysteria2", "hysteria", "wireguard", "socks",
 }
 REQUEST_TIMEOUT = 30
 USER_AGENT = "JAVIDSUB-Subscription-Merger/2.0"
@@ -257,6 +264,204 @@ def fingerprint(config: str) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+# --- Real-delay testing -------------------------------------------------
+# Mihomo performs the actual proxy handshake and an HTTPS request through
+# each config. TCP connect alone is only a cheap pre-filter, never the result.
+OUTPUT_LIMIT = int(os.getenv("OUTPUT_LIMIT", "300"))
+REAL_DELAY_TIMEOUT_MS = int(os.getenv("REAL_DELAY_TIMEOUT_MS", "4000"))
+REAL_DELAY_CONCURRENCY = int(os.getenv("REAL_DELAY_CONCURRENCY", "128"))
+TCP_PREFILTER_TIMEOUT = float(os.getenv("TCP_PREFILTER_TIMEOUT", "1.2"))
+MAX_REAL_DELAY_CANDIDATES = int(os.getenv("MAX_REAL_DELAY_CANDIDATES", "6000"))
+MIHOMO_BIN = os.getenv("MIHOMO_BIN", "mihomo")
+TEST_URL = os.getenv("REAL_DELAY_TEST_URL", "https://www.gstatic.com/generate_204")
+UDP_SCHEMES = {"hy2", "hysteria2", "hysteria", "tuic", "wireguard"}
+
+
+def scheme_of(config):
+    return config.split("://", 1)[0].lower() if "://" in config else ""
+
+
+def tcp_prefilter(configs):
+    """Return (config, connect_ms) for reachable TCP endpoints; UDP bypasses."""
+    def check(config):
+        if scheme_of(config) in UDP_SCHEMES:
+            return config, 0.0
+        host_port = extract_host_port(config)
+        if not host_port:
+            return None
+        started = time.monotonic()
+        try:
+            with socket.create_connection(host_port, timeout=TCP_PREFILTER_TIMEOUT):
+                return config, (time.monotonic() - started) * 1000
+        except OSError:
+            return None
+    passed = []
+    with ThreadPoolExecutor(max_workers=300) as pool:
+        for result in pool.map(check, configs):
+            if result:
+                passed.append(result)
+    # Fastest endpoints first, but keep every UDP config for real testing.
+    passed.sort(key=lambda item: item[1])
+    return [config for config, _ in passed[:MAX_REAL_DELAY_CANDIDATES]]
+
+
+def to_mihomo_uri(config, name):
+    """Rename a config uniquely; convert legacy VMess base64-JSON to URI form."""
+    if scheme_of(config) == "vmess" and "@" not in config.split("#", 1)[0]:
+        data = parse_vmess(config)
+        if data:
+            query = {
+                "encryption": data.get("scy") or "auto",
+                "type": data.get("net") or "tcp",
+                "security": data.get("tls") or "none",
+            }
+            for src, dst in (("sni", "sni"), ("host", "host"), ("path", "path")):
+                if data.get(src):
+                    query[dst] = data[src]
+            if data.get("type") and data["type"] != "none":
+                query["headerType"] = data["type"]
+            if str(data.get("aid", "0")) != "0":
+                query["alterId"] = data["aid"]
+            if data.get("alpn"):
+                query["alpn"] = data["alpn"]
+            if data.get("fp"):
+                query["fp"] = data["fp"]
+            config = (
+                f"vmess://{data['id']}@{data['add']}:{data['port']}"
+                f"?{urlencode(query)}"
+            )
+    return config.split("#", 1)[0] + "#" + name
+
+
+def _mihomo_batch(batch, batch_no):
+    """Real-delay test one batch; return [(delay_ms, original_config)]."""
+    with tempfile.TemporaryDirectory(prefix="javidsub-") as tmp:
+        root = Path(tmp)
+        names = [f"node-{batch_no}-{i}" for i in range(len(batch))]
+        (root / "provider.txt").write_text(
+            "\n".join(to_mihomo_uri(c, n) for c, n in zip(batch, names)) + "\n",
+            encoding="utf-8",
+        )
+        # Ports vary per batch so a slow shutdown cannot collide with the next.
+        controller = 19090 + (batch_no % 100)
+        (root / "config.yaml").write_text(f"""mixed-port: {17890 + (batch_no % 100)}
+external-controller: 127.0.0.1:{controller}
+mode: rule
+log-level: warning
+proxy-providers:
+  batch:
+    type: file
+    path: ./provider.txt
+    health-check:
+      enable: true
+      url: {TEST_URL}
+      interval: 86400
+      timeout: {REAL_DELAY_TIMEOUT_MS}
+      lazy: false
+      expected-status: 204
+proxy-groups:
+  - name: TEST
+    type: select
+    use: [batch]
+rules:
+  - MATCH,TEST
+""", encoding="utf-8")
+        log = open(root / "mihomo.log", "w", encoding="utf-8")
+        proc = subprocess.Popen(
+            [MIHOMO_BIN, "-d", str(root), "-f", str(root / "config.yaml")],
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+        base = f"http://127.0.0.1:{controller}"
+        session = requests.Session()
+        try:
+            deadline = time.monotonic() + 15
+            while True:
+                if proc.poll() is not None:
+                    raise RuntimeError("mihomo exited during startup")
+                try:
+                    if session.get(base + "/version", timeout=1).ok:
+                        break
+                except requests.RequestException:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("mihomo controller did not start")
+                    time.sleep(0.1)
+            provider = session.get(
+                base + "/providers/proxies/batch", timeout=10
+            ).json()
+            parsed = {p["name"] for p in provider.get("proxies", [])}
+            jobs = [(n, c) for n, c in zip(names, batch) if n in parsed]
+
+            def test(job):
+                name, config = job
+                try:
+                    response = session.get(
+                        f"{base}/providers/proxies/batch/{quote(name, safe='')}/healthcheck",
+                        params={"url": TEST_URL, "timeout": REAL_DELAY_TIMEOUT_MS},
+                        timeout=REAL_DELAY_TIMEOUT_MS / 1000 + 3,
+                    )
+                    if response.ok:
+                        delay = response.json().get("delay")
+                        if isinstance(delay, (int, float)) and delay > 0:
+                            return float(delay), config
+                except (requests.RequestException, ValueError):
+                    pass
+                return None
+
+            results = []
+            with ThreadPoolExecutor(max_workers=REAL_DELAY_CONCURRENCY) as pool:
+                for future in as_completed(pool.submit(test, job) for job in jobs):
+                    result = future.result()
+                    if result:
+                        results.append(result)
+            print(
+                f"batch {batch_no}: parsed {len(jobs)}/{len(batch)}, "
+                f"real-delay passed {len(results)}"
+            )
+            return results
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            log.close()
+
+
+def real_delay_rank(configs):
+    """Two real-delay rounds; second round re-checks the fastest finalists."""
+    candidates = tcp_prefilter(configs)
+    print(f"TCP pre-filter passed / candidates for real delay: {len(candidates)}")
+    results = []
+    batch_size = 1000
+    for start in range(0, len(candidates), batch_size):
+        results.extend(_mihomo_batch(
+            candidates[start:start + batch_size], start // batch_size
+        ))
+    results.sort(key=lambda item: item[0])
+    print(f"Real-delay round 1 passed: {len(results)}")
+    if not results:
+        return []
+    finalists = [config for _, config in results[:OUTPUT_LIMIT * 2]]
+    verified = _mihomo_batch(finalists, 999)
+    verified.sort(key=lambda item: item[0])
+    print(f"Real-delay round 2 passed: {len(verified)}")
+    # If round 2 was unusually harsh, fill from round 1 rather than shrink.
+    chosen, seen = [], set()
+    for delay, config in verified + results:
+        key = fingerprint(config)
+        if key not in seen:
+            seen.add(key)
+            chosen.append((delay, config))
+        if len(chosen) >= OUTPUT_LIMIT:
+            break
+    return chosen
+
+
+def rename_with_delay(config, rank, delay):
+    base = config.split("#", 1)[0]
+    return f"{base}#JAVIDSUB-{rank:03d}-{int(round(delay))}ms"
+
+
 def get_subscription_urls():
     raw = os.getenv("MY_SUBS_LIST", "")
     # Support newline, comma, or semicolon separated secrets.
@@ -286,6 +491,7 @@ def fetch_and_process_subs():
     print(f"تعداد منابع ورودی: {len(urls)}")
     session = requests.Session()
     all_configs = []
+    seen = set()
     totals = {
         "downloaded_lines": 0,
         "errors": 0,
@@ -305,14 +511,24 @@ def fetch_and_process_subs():
             stats["lines"] = len(lines)
 
             for line in lines:
-                # Preserve every non-empty line without validating or deduplicating.
+                if not is_valid_config(line):
+                    stats["invalid"] += 1
+                    continue
+                stats["valid"] += 1
+                key = fingerprint(line)
+                if key in seen:
+                    stats["duplicates"] += 1
+                    continue
+                seen.add(key)
                 all_configs.append(line)
                 stats["added"] += 1
 
             print(
                 f"[{index}/{len(urls)}] OK | "
                 f"خطوط دریافت‌شده: {stats['lines']} | "
-                f"خطوط نگه‌داشته‌شده: {stats['added']} | منبع: {url[:75]}"
+                f"معتبر: {stats['valid']} | جدید: {stats['added']} | "
+                f"تکراری: {stats['duplicates']} | نامعتبر: {stats['invalid']} | "
+                f"منبع: {url[:75]}"
             )
         except requests.RequestException as exc:
             totals["errors"] += 1
@@ -323,25 +539,29 @@ def fetch_and_process_subs():
 
         totals["downloaded_lines"] += stats["lines"]
 
-    final_configs = all_configs
+    ranked = real_delay_rank(all_configs)
+    final_configs = [
+        rename_with_delay(config, rank, delay)
+        for rank, (delay, config) in enumerate(ranked, 1)
+    ]
     print("\n========== گزارش نهایی JAVIDSUB ==========")
     print(f"تعداد منابع: {len(urls)}")
     print(f"مجموع خطوط غیرخالی دریافت‌شده: {totals['downloaded_lines']}")
-    print("اعتبارسنجی کانفیگ‌ها: غیرفعال")
-    print("حذف موارد تکراری: غیرفعال")
+    print("اعتبارسنجی کانفیگ‌ها: فعال")
+    print("حذف موارد تکراری: فعال")
     print(f"خطاهای دریافت/پردازش منبع: {totals['errors']}")
-    print(f"تعداد خطوط خروجی (با احتساب همه خطوط ورودی): {len(final_configs)}")
+    print(f"تعداد کانفیگ‌های سریع خروجی: {len(final_configs)}")
     print("===========================================\n")
 
     if not final_configs:
-        print("ERROR: هیچ خط غیرخالی‌ای دریافت نشد؛ خروجی قبلی حفظ می‌شود.")
+        print("ERROR: هیچ کانفیگی تست Real Delay را پاس نکرد؛ خروجی قبلی حفظ می‌شود.")
         raise SystemExit(1)
 
     output_path = "JAVIDSUB.txt"
     with open(output_path, "w", encoding="utf-8", newline="\n") as output:
         output.write("\n".join(final_configs) + "\n")
 
-    print(f"فایل {output_path} با {len(final_configs)} خط ذخیره شد؛ اعتبارسنجی و حذف تکراری‌ها انجام نشد.")
+    print(f"فایل {output_path} با {len(final_configs)} کانفیگ تست‌شده ذخیره شد.")
 
 
 if __name__ == "__main__":
