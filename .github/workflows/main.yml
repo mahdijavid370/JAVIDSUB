@@ -25,10 +25,24 @@ jobs:
       - name: Install Dependencies
         run: pip install requests
 
-      - name: Run Merge Script
+      - name: Install Mihomo
+        env:
+          MIHOMO_VERSION: v1.19.36
+        run: |
+          curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-compatible-${MIHOMO_VERSION}.gz" -o /tmp/mihomo.gz
+          gzip -dc /tmp/mihomo.gz > /tmp/mihomo
+          chmod +x /tmp/mihomo
+          /tmp/mihomo -v
+
+      - name: Run Merge and Real-Delay Test
         env:
           MY_SUBS_LIST: ${{ secrets.MY_SUBS_LIST }}
           PYTHONUNBUFFERED: "1"
+          MIHOMO_BIN: /tmp/mihomo
+          OUTPUT_LIMIT: "300"
+          REAL_DELAY_TIMEOUT_MS: "4000"
+          REAL_DELAY_CONCURRENCY: "128"
+          MAX_REAL_DELAY_CANDIDATES: "6000"
         run: python process.py
 
       - name: Upload Artifacts
